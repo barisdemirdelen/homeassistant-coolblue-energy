@@ -35,7 +35,7 @@ All six are **external statistics**, not sensors — see
 
 ## Requirements
 
-- Home Assistant **≥ 2026.2.3**
+- Home Assistant **≥ 2026.9.0**
 - A [Coolblue Energy](https://www.coolblue.nl/energie) electricity and/or gas contract
 - Your Coolblue account **e-mail address** and **password**
 

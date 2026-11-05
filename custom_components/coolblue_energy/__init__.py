@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import voluptuous as vol
+import probatio
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant, ServiceCall
@@ -21,10 +21,10 @@ from .coordinator import CoolblueConfigEntry, CoolblueCoordinator, CoolblueRunti
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
-_REIMPORT_SCHEMA = vol.Schema(
+_REIMPORT_SCHEMA = probatio.Schema(
     {
-        vol.Required(ATTR_CONFIG_ENTRY_ID): cv.string,
-        vol.Required(ATTR_START_DATE): cv.date,
+        probatio.Required(ATTR_CONFIG_ENTRY_ID): cv.string,
+        probatio.Required(ATTR_START_DATE): cv.date,
     }
 )
 

@@ -12,8 +12,8 @@ from datetime import timedelta
 from unittest.mock import AsyncMock, patch
 
 import aiohttp
+import probatio
 import pytest
-import voluptuous as vol
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
@@ -258,7 +258,7 @@ async def test_reimport_requires_a_target(
     await _setup(hass, config_entry, mock_api_client)
     before = mock_api_client.get_hourly_energy.call_count
 
-    with pytest.raises(vol.Invalid):
+    with pytest.raises(probatio.Invalid):
         await hass.services.async_call(
             DOMAIN,
             SERVICE_REIMPORT_STATISTICS,

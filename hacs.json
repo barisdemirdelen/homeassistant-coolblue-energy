@@ -2,7 +2,7 @@
   "name": "Coolblue Energy",
   "country": "NL",
   "render_readme": true,
-  "homeassistant": "2026.2.3",
+  "homeassistant": "2026.9.0",
   "zip_release": true,
   "filename": "coolblue_energy.zip",
   "hide_default_branch": false,
