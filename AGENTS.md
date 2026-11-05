@@ -89,8 +89,8 @@ Test at the existing seams, one file per seam:
 | integration metadata                  | `tests/test_metadata.py`     |
 
 Assert on observable behavior at those boundaries, not on private helpers or internal call
-order. Fixtures and entry factories live in `tests/conftest.py` (`make_electricity_entry`,
-`make_day_gas`, `mock_api_client`, `coordinator`, …) — build test data from
+order. Fixtures and entry factories live in `tests/conftest.py` (`make_day`, `make_entry`,
+`mock_api_client`, `coordinator`, …) — build test data from
 those helpers instead of hand-rolling `MeterReadingEntry` literals, and add new factories
 there rather than duplicating setup per test.
 

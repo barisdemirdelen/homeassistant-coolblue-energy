@@ -2,7 +2,7 @@
 test_coordinator.py
 
 Tests for:
-  - _day_start_utc / _entry_to_utc   (timezone helpers)
+  - _day_start_utc   (timezone helper)
   - CoolblueCoordinator._inject_statistics
   - CoolblueCoordinator._async_backfill
   - CoolblueCoordinator._async_update_data
@@ -19,6 +19,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.components.recorder.common import (
+    async_wait_recording_done,
+)
 
 from custom_components.coolblue_energy.const import (
     BACKFILL_DAYS,
@@ -35,10 +38,10 @@ from custom_components.coolblue_energy.coordinator import (
 from custom_components.coolblue_energy.ha_external_statistics.recorder import (
     async_get_last_sum,
 )
-from custom_components.coolblue_energy.statistics import (
-    _day_start_utc,
-    _entry_to_utc,
-)
+from custom_components.coolblue_energy.statistics import _day_start_utc
+
+from .conftest import FAKE_DAY, hour_starts, make_day
+from .ha_external_statistics.conftest import async_stat_rows
 
 _STATS_PATH = "custom_components.coolblue_energy.ha_external_statistics.recorder.statistics_during_period"
 _GET_SUM_PATH = "custom_components.coolblue_energy.ha_external_statistics.recorder.async_get_last_sum"
@@ -65,46 +68,11 @@ def _spy_on(target: object, name: str) -> Any:
     return patch.object(target, name, wraps=getattr(target, name))
 
 
+def _days_ago(n: int) -> date:
+    return dt_util.now().date() - timedelta(days=n)
+
+
 # ── Timezone helpers ──────────────────────────────────────────────────────────
-
-
-class TestEntryToUtc:
-    """_entry_to_utc converts 'HH:MM' Amsterdam-local to UTC."""
-
-    def test_winter_cet_offset(self):
-        """CET = UTC+1: 14:00 Amsterdam on Jan 15 → 13:00 UTC."""
-        assert _entry_to_utc("14:00", date(2026, 1, 15)) == datetime(
-            2026, 1, 15, 13, 0, tzinfo=UTC
-        )
-
-    def test_summer_cest_offset(self):
-        """CEST = UTC+2: 14:00 Amsterdam on Jul 15 → 12:00 UTC."""
-        assert _entry_to_utc("14:00", date(2026, 7, 15)) == datetime(
-            2026, 7, 15, 12, 0, tzinfo=UTC
-        )
-
-    def test_midnight_winter_crosses_day_boundary(self):
-        """00:00 Amsterdam CET → 23:00 of the previous UTC day."""
-        assert _entry_to_utc("00:00", date(2026, 1, 15)) == datetime(
-            2026, 1, 14, 23, 0, tzinfo=UTC
-        )
-
-    def test_midnight_summer_crosses_day_boundary(self):
-        """00:00 Amsterdam CEST → 22:00 of the previous UTC day."""
-        assert _entry_to_utc("00:00", date(2026, 7, 15)) == datetime(
-            2026, 7, 14, 22, 0, tzinfo=UTC
-        )
-
-    def test_result_is_utc(self):
-        result = _entry_to_utc("10:00", date(2026, 3, 1))
-        assert result.tzinfo is UTC
-
-    def test_hours_across_24h_day(self):
-        """Consecutive hours must be exactly 1 h apart in UTC."""
-        day = date(2026, 1, 20)
-        times = [_entry_to_utc(f"{h:02d}:00", day) for h in range(24)]
-        diffs = [times[i + 1] - times[i] for i in range(23)]
-        assert all(d == timedelta(hours=1) for d in diffs)
 
 
 class TestDayStartUtc:
@@ -121,11 +89,6 @@ class TestDayStartUtc:
         assert _day_start_utc(date(2026, 7, 15)) == datetime(
             2026, 7, 14, 22, 0, tzinfo=UTC
         )
-
-    def test_equals_first_entry_utc(self):
-        """_day_start_utc must equal _entry_to_utc('00:00', day)."""
-        for day in [date(2026, 1, 15), date(2026, 7, 15)]:
-            assert _day_start_utc(day) == _entry_to_utc("00:00", day)
 
     def test_dst_spring_forward_2026(self):
         """2026 spring forward is March 29 (last Sunday of March).
@@ -194,10 +157,12 @@ class TestAsyncGetLastSum:
 
 
 class TestInjectStatistics:
-    async def test_returns_correct_end_sums(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
-        """End-of-day sums = seed + (24 h × hourly delta)."""
+    async def test_returns_correct_end_sums(self, coordinator, fake_day):
+        """End-of-day sums = seed + (24 h × hourly delta), every one rising.
+
+        Feed-in kWh and compensation arrive negative from the API; the returned
+        and compensation series must still grow.
+        """
         seed = {
             STAT_ELECTRICITY_CONSUMED: 1000.0,
             STAT_ELECTRICITY_RETURNED: 200.0,
@@ -208,11 +173,7 @@ class TestInjectStatistics:
         }
         with patch(_ADD_PATH):
             result = await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=seed,
+                fake_day, fake_day, FAKE_DAY, seed_sums=seed
             )
 
         assert result[STAT_ELECTRICITY_CONSUMED] == pytest.approx(1024.0)  # +24×1.0
@@ -220,13 +181,11 @@ class TestInjectStatistics:
         assert result[STAT_GAS_CONSUMED] == pytest.approx(51.2)  # +24×0.05
         assert result[STAT_ELECTRICITY_COST] == pytest.approx(106.0)  # +24×0.25
         assert result[STAT_ELECTRICITY_RETURNED_COMPENSATION] == pytest.approx(
-            10.0
-        )  # +24×0.0 (production=0.0)
+            11.2
+        )  # +24×0.05
         assert result[STAT_GAS_COST] == pytest.approx(22.4)  # +24×0.10
 
-    async def test_queries_db_when_seed_is_none(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
+    async def test_queries_db_when_seed_is_none(self, coordinator, fake_day):
         """seed_sums=None must trigger an async_get_last_sum call for each stat."""
         queried = []
 
@@ -236,33 +195,21 @@ class TestInjectStatistics:
 
         with patch(_GET_SUM_PATH, side_effect=spy), patch(_ADD_PATH):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=None,
+                fake_day, fake_day, FAKE_DAY, seed_sums=None
             )
 
         assert set(queried) == set(_ALL_STATS)
 
-    async def test_does_not_query_db_when_seed_provided(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
+    async def test_does_not_query_db_when_seed_provided(self, coordinator, fake_day):
         """When a valid seed_sums dict is provided, the DB must not be queried."""
         with patch(_GET_SUM_PATH) as mock_get_sum, patch(_ADD_PATH):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=_EMPTY_SEED,
+                fake_day, fake_day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
         mock_get_sum.assert_not_called()
 
-    async def test_statistic_data_timestamps_are_utc(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
+    async def test_statistic_data_timestamps_are_utc(self, coordinator, fake_day):
         """First entry (00:00 Amsterdam on 2026-01-14) must be 2026-01-13 23:00 UTC."""
         captured = {}
 
@@ -272,18 +219,12 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=_EMPTY_SEED,
+                fake_day, fake_day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
         assert captured["first_start"] == datetime(2026, 1, 13, 23, 0, tzinfo=UTC)
 
-    async def test_statistic_data_sums_accumulate(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
+    async def test_statistic_data_sums_accumulate(self, coordinator, fake_day):
         """state = hourly delta; sum = running total. Checked for first 3 hours."""
         captured_elec = []
 
@@ -293,11 +234,7 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=_EMPTY_SEED,
+                fake_day, fake_day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
         assert captured_elec[0]["state"] == pytest.approx(1.0)  # hour 0 delta
@@ -306,9 +243,7 @@ class TestInjectStatistics:
         assert captured_elec[1]["sum"] == pytest.approx(2.0)
         assert captured_elec[23]["sum"] == pytest.approx(24.0)  # full day
 
-    async def test_seed_carried_into_sum(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
+    async def test_seed_carried_into_sum(self, coordinator, fake_day):
         """A non-zero seed must offset all sums in the day's StatisticData."""
         seed = {**_EMPTY_SEED, STAT_ELECTRICITY_CONSUMED: 500.0}
         captured_sums = []
@@ -319,19 +254,13 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=seed,
+                fake_day, fake_day, FAKE_DAY, seed_sums=seed
             )
 
         assert captured_sums[0] == pytest.approx(501.0)  # 500 + 1 kWh
         assert captured_sums[-1] == pytest.approx(524.0)  # 500 + 24 kWh
 
-    async def test_calls_async_add_for_all_stats(
-        self, coordinator, fake_electricity, fake_gas, fake_costs
-    ):
+    async def test_calls_async_add_for_all_stats(self, coordinator, fake_day):
         called_ids = []
 
         def capture(hass, metadata, stat_data):
@@ -339,11 +268,7 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                fake_costs,
-                date(2026, 1, 14),
-                seed_sums=_EMPTY_SEED,
+                fake_day, fake_day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
         assert set(called_ids) == set(_ALL_STATS)
@@ -352,11 +277,11 @@ class TestInjectStatistics:
         """Empty entry lists must produce no async_add_external_statistics call."""
         with patch(_ADD_PATH) as mock_add:
             await coordinator._inject_statistics(
-                [], [], [], date(2026, 1, 14), seed_sums=_EMPTY_SEED
+                [], [], FAKE_DAY, seed_sums=_EMPTY_SEED
             )
         mock_add.assert_not_called()
 
-    async def test_gas_stat_uses_entry_gas_field(self, coordinator, fake_gas):
+    async def test_gas_stat_uses_entry_gas_field(self, coordinator, fake_day):
         """STAT_GAS_CONSUMED must read entry.gas, not entry.electricity.total."""
         captured = {}
 
@@ -366,18 +291,14 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                [], fake_gas, [], date(2026, 1, 14), seed_sums=_EMPTY_SEED
+                [], fake_day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
         assert captured["first_state"] == pytest.approx(0.05)
 
-    async def test_electricity_cost_excludes_production(
-        self, coordinator, fake_electricity, fake_gas
-    ):
-        """STAT_ELECTRICITY_COST must only track electricity.total, not production credit."""
-        from .conftest import make_day_costs
-
-        costs = make_day_costs(electricity_cost=0.30, production_cost=-0.08)
+    async def test_electricity_cost_excludes_compensation(self, coordinator):
+        """STAT_ELECTRICITY_COST must only track electricity cost, not feed-in credit."""
+        day = make_day(electricity_cost=0.30, compensation=0.08)
         captured = {}
 
         def capture(hass, metadata, stat_data):
@@ -386,23 +307,14 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                costs,
-                date(2026, 1, 14),
-                seed_sums=_EMPTY_SEED,
+                day, day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
         # Must be 0.30 only, NOT 0.30 + (-0.08) = 0.22
         assert captured["first_state"] == pytest.approx(0.30)
 
-    async def test_electricity_returned_compensation_stat(
-        self, coordinator, fake_electricity, fake_gas
-    ):
-        """STAT_ELECTRICITY_RETURNED_COMPENSATION must track -production per entry."""
-        from .conftest import make_day_costs
-
-        costs = make_day_costs(electricity_cost=0.25, production_cost=-0.05)
+    async def test_electricity_returned_compensation_stat(self, coordinator, fake_day):
+        """STAT_ELECTRICITY_RETURNED_COMPENSATION must track the credit as positive."""
         captured = {}
 
         def capture(hass, metadata, stat_data):
@@ -412,14 +324,10 @@ class TestInjectStatistics:
 
         with patch(_ADD_PATH, side_effect=capture):
             await coordinator._inject_statistics(
-                fake_electricity,
-                fake_gas,
-                costs,
-                date(2026, 1, 14),
-                seed_sums=_EMPTY_SEED,
+                fake_day, fake_day, FAKE_DAY, seed_sums=_EMPTY_SEED
             )
 
-        # -(-0.05) = +0.05 per hour; 24 h × 0.05 = 1.20
+        # API credit -0.05 → +0.05 per hour; 24 h × 0.05 = 1.20
         assert all(pytest.approx(0.05) == s for s in captured["states"])
         assert captured["end_sum"] == pytest.approx(1.20)
 
@@ -428,23 +336,21 @@ class TestInjectStatistics:
 
 
 class TestAsyncBackfill:
-    async def test_fetches_elec_and_gas_for_each_day(self, coordinator):
-        """get_hourly_energy must be called three times per day (elec + gas + costs)."""
+    async def test_fetches_each_day_once(self, coordinator):
+        """One /api/insights call carries a whole day of every energy type."""
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator._async_backfill(BACKFILL_DAYS)
 
-        assert coordinator._client.get_hourly_energy.call_count == BACKFILL_DAYS * 3
+        assert coordinator._client.get_hourly_energy.call_count == BACKFILL_DAYS
 
-    async def test_returns_yesterday_coordinator_data(
-        self, coordinator, fake_electricity, fake_gas
-    ):
+    async def test_returns_yesterday_coordinator_data(self, coordinator):
         """After backfill, coordinator._last_data must contain yesterday's entries."""
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator._async_backfill(BACKFILL_DAYS)
 
         assert isinstance(coordinator._last_data, CoordinatorData)
-        assert coordinator._last_data.electricity == fake_electricity
-        assert coordinator._last_data.gas == fake_gas
+        assert coordinator._last_data.electricity == make_day(_days_ago(1))
+        assert coordinator._last_data.gas == make_day(_days_ago(1))
 
     async def test_seeds_are_chained_across_days(self, coordinator):
         """
@@ -493,9 +399,7 @@ class TestAsyncBackfill:
         # keeps the existing seed so no extra DB queries are issued.
         assert len(get_sum_calls) == 6
 
-    async def test_failed_day_does_not_abort_remaining_days(
-        self, coordinator, fake_electricity, fake_gas
-    ):
+    async def test_failed_day_does_not_abort_remaining_days(self, coordinator):
         """All days after a failure must still be processed."""
         original_fetch = coordinator._fetch_day
         fetch_count = [0]
@@ -519,9 +423,7 @@ class TestAsyncBackfill:
 
 
 class TestAsyncUpdateData:
-    async def test_first_run_triggers_backfill(
-        self, coordinator, fake_electricity, fake_gas
-    ):
+    async def test_first_run_triggers_backfill(self, coordinator):
         """On first call (_stats_backfilled=False), backfill is run and flag is set."""
         backfill_calls = []
 
@@ -536,9 +438,7 @@ class TestAsyncUpdateData:
         assert coordinator._stats_backfilled is True
         assert isinstance(result, CoordinatorData)
 
-    async def test_subsequent_run_skips_backfill(
-        self, coordinator, fake_electricity, fake_gas
-    ):
+    async def test_subsequent_run_skips_backfill(self, coordinator):
         """With _stats_backfilled=True, backfill must NOT run again."""
         coordinator._stats_backfilled = True
         backfill_calls = []
@@ -552,7 +452,7 @@ class TestAsyncUpdateData:
             result = await coordinator._async_update_data()
 
         assert backfill_calls == []
-        assert result.electricity == fake_electricity
+        assert result.electricity == make_day(_days_ago(1))
 
     async def test_wraps_exception_in_update_failed(self, coordinator):
         """Any unhandled exception from the API must be re-raised as UpdateFailed."""
@@ -577,7 +477,7 @@ class TestAsyncRetryRecentDays:
     Coolblue sometimes publishes data for a day several hours late.  The
     method must:
       - look back N days instead of just yesterday,
-      - skip (and retry next poll) days that return empty lists,
+      - skip (and retry next poll) days that return no readings,
       - keep processing remaining days after a skip or an exception,
       - re-raise only when *every* attempt fails (API completely down).
     """
@@ -585,32 +485,30 @@ class TestAsyncRetryRecentDays:
     # ── basic coverage ────────────────────────────────────────────────────────
 
     async def test_fetches_all_days(self, coordinator):
-        """get_hourly_energy must be called 3× per day (elec + gas + costs)."""
+        """get_hourly_energy must be called once per day."""
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator._async_retry_recent_days(3)
 
-        assert coordinator._client.get_hourly_energy.call_count == 3 * 3
+        assert coordinator._client.get_hourly_energy.call_count == 3
 
-    async def test_returns_yesterday_data_when_all_available(
-        self, coordinator, fake_electricity, fake_gas
-    ):
+    async def test_returns_yesterday_data_when_all_available(self, coordinator):
         """When all days have data, coordinator._last_data must reflect yesterday's entries."""
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator._async_retry_recent_days(3)
 
-        assert coordinator._last_data.electricity == fake_electricity
-        assert coordinator._last_data.gas == fake_gas
+        assert coordinator._last_data.electricity == make_day(_days_ago(1))
+        assert coordinator._last_data.gas == make_day(_days_ago(1))
 
     # ── empty-day handling ────────────────────────────────────────────────────
 
     async def test_skips_injection_for_empty_day(self, coordinator):
-        """A day that returns ([], [], []) must not inject any data for that day."""
+        """A day that returns no rows must not inject any data for that day."""
         empty_day = dt_util.now().date() - timedelta(days=2)
         original_fetch = coordinator._fetch_day
 
         async def patched_fetch(day):
             if day == empty_day:
-                return [], [], []
+                return []
             return await original_fetch(day)
 
         coordinator._fetch_day = patched_fetch
@@ -635,7 +533,7 @@ class TestAsyncRetryRecentDays:
         async def patched_fetch(day):
             fetch_count[0] += 1
             if (dt_util.now().date() - day).days == 2:
-                return [], [], []
+                return []
             return await original_fetch(day)
 
         coordinator._fetch_day = patched_fetch
@@ -660,7 +558,7 @@ class TestAsyncRetryRecentDays:
 
         async def patched_fetch(day):
             if (dt_util.now().date() - day).days == 2:
-                return [], [], []
+                return []
             return await original_fetch(day)
 
         coordinator._fetch_day = patched_fetch
@@ -674,14 +572,14 @@ class TestAsyncRetryRecentDays:
         assert len(get_sum_calls) == 12
 
     async def test_returns_most_recent_day_with_data_when_yesterday_empty(
-        self, coordinator, fake_electricity, fake_gas
+        self, coordinator
     ):
         """If yesterday returns empty, coordinator._last_data must come from a prior day."""
         original_fetch = coordinator._fetch_day
 
         async def patched_fetch(day):
             if (dt_util.now().date() - day).days == 1:  # yesterday
-                return [], [], []
+                return []
             return await original_fetch(day)
 
         coordinator._fetch_day = patched_fetch
@@ -690,14 +588,14 @@ class TestAsyncRetryRecentDays:
             await coordinator._async_retry_recent_days(3)
 
         # yesterday was empty; last_data comes from the most-recent earlier day
-        assert coordinator._last_data.electricity == fake_electricity
-        assert coordinator._last_data.gas == fake_gas
+        assert coordinator._last_data.electricity == make_day(_days_ago(2))
+        assert coordinator._last_data.gas == make_day(_days_ago(2))
 
     async def test_returns_empty_coordinator_data_when_all_days_empty(
         self, coordinator
     ):
-        """If every day returns ([], [], []), coordinator._last_data stays empty."""
-        coordinator._fetch_day = AsyncMock(return_value=([], [], []))
+        """If every day returns no rows, coordinator._last_data stays empty."""
+        coordinator._fetch_day = AsyncMock(return_value=[])
 
         with patch(_ADD_PATH):
             await coordinator._async_retry_recent_days(3)
@@ -707,9 +605,7 @@ class TestAsyncRetryRecentDays:
 
     # ── exception handling ────────────────────────────────────────────────────
 
-    async def test_partial_failure_still_returns_successful_data(
-        self, coordinator, fake_electricity, fake_gas
-    ):
+    async def test_partial_failure_still_returns_successful_data(self, coordinator):
         """A transient exception on one day must not prevent other days from succeeding."""
         original_fetch = coordinator._fetch_day
 
@@ -723,8 +619,8 @@ class TestAsyncRetryRecentDays:
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator._async_retry_recent_days(3)
 
-        assert coordinator._last_data.electricity == fake_electricity
-        assert coordinator._last_data.gas == fake_gas
+        assert coordinator._last_data.electricity == make_day(_days_ago(1))
+        assert coordinator._last_data.gas == make_day(_days_ago(1))
 
     async def test_failed_day_does_not_abort_remaining_days(self, coordinator):
         """An exception on one day must not stop processing of subsequent days."""
@@ -831,14 +727,14 @@ class TestAsyncReimportStatistics:
     # ── basic coverage ────────────────────────────────────────────────────────
 
     async def test_fetches_correct_number_of_days(self, coordinator):
-        """get_hourly_energy is called 3× for each day in the requested range."""
+        """get_hourly_energy is called once for each day in the requested range."""
         start = dt_util.now().date() - timedelta(days=5)
 
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator.async_reimport_statistics(start)
 
-        # 5 days (start … yesterday) × 3 calls (elec + gas + costs)
-        assert coordinator._client.get_hourly_energy.call_count == 5 * 3
+        # 5 days (start … yesterday), one call each
+        assert coordinator._client.get_hourly_energy.call_count == 5
 
     async def test_fetches_single_day_when_start_is_yesterday(self, coordinator):
         """Passing yesterday as start_date must result in exactly one day fetched."""
@@ -847,7 +743,7 @@ class TestAsyncReimportStatistics:
         with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
             await coordinator.async_reimport_statistics(start)
 
-        assert coordinator._client.get_hourly_energy.call_count == 3
+        assert coordinator._client.get_hourly_energy.call_count == 1
 
     async def test_does_nothing_when_start_is_today(self, coordinator):
         """start_date == today must not fetch anything."""
@@ -938,7 +834,7 @@ class TestAsyncReimportStatistics:
 
         async def patched_fetch(day):
             if (dt_util.now().date() - day).days == 2:
-                return [], [], []
+                return []
             return await original_fetch(day)
 
         coordinator._fetch_day = patched_fetch
@@ -984,283 +880,118 @@ class TestAsyncReimportStatistics:
         async_set_updated_data.assert_called_once()
 
 
-# ── _fetch_day — partial contract support ─────────────────────────────────────
+# ── Readings per energy type ──────────────────────────────────────────────────
 
 
-class TestFetchDay:
+async def _rows(hass, stat_id: str, day: date) -> list:
+    """The hourly rows the recorder holds for *stat_id* on Amsterdam day *day*."""
+    await async_wait_recording_done(hass)
+    starts = hour_starts(day)
+    return await async_stat_rows(
+        hass, stat_id, starts[0], starts[-1] + timedelta(hours=1)
+    )
+
+
+async def _stored(hass, stat_id: str, day: date) -> list[datetime]:
+    """UTC starts of the rows the recorder holds for *stat_id* on *day*."""
+    return [
+        datetime.fromtimestamp(r["start"], UTC) for r in await _rows(hass, stat_id, day)
+    ]
+
+
+async def _last_sum(hass, stat_id: str, day: date) -> float | None:
+    """The running sum the recorder holds at the last hour of *day*."""
+    return (await _rows(hass, stat_id, day))[-1]["sum"]
+
+
+_ELECTRICITY_STATS = (
+    STAT_ELECTRICITY_CONSUMED,
+    STAT_ELECTRICITY_RETURNED,
+    STAT_ELECTRICITY_COST,
+    STAT_ELECTRICITY_RETURNED_COMPENSATION,
+)
+_GAS_STATS = (STAT_GAS_CONSUMED, STAT_GAS_COST)
+
+
+class TestReadingsPerEnergyType:
     """
-    _fetch_day must fetch electricity and gas independently so that a
-    contract with only one energy type still works.
-    """
+    One /api/insights row carries every energy type. A type the location has no
+    meter for, or that Coolblue has not published yet, is ``null``; a type that
+    is ``null`` in every row of a day is left out of that day's statistics.
 
-    async def test_returns_both_when_both_available(
-        self, coordinator, fake_electricity, fake_gas
-    ):
-        """Normal case: both energy types return data."""
-        electricity, gas, _costs = await coordinator._fetch_day(
-            dt_util.now().date() - timedelta(days=1)
-        )
-        assert electricity == fake_electricity
-        assert gas == fake_gas
-
-    async def test_electricity_fetch_fails_returns_empty_electricity(
-        self, coordinator, fake_gas
-    ):
-        """If only electricity raises (gas-only contract), electricity=[] is returned."""
-
-        async def side_effect(req):
-            if req.energy_type == "electricity":
-                raise RuntimeError("No electricity contract")
-            return fake_gas
-
-        coordinator._client.get_hourly_energy.side_effect = side_effect
-
-        electricity, gas, _costs = await coordinator._fetch_day(
-            dt_util.now().date() - timedelta(days=1)
-        )
-        assert electricity == []
-        assert gas == fake_gas
-
-    async def test_gas_fetch_fails_returns_empty_gas(
-        self, coordinator, fake_electricity
-    ):
-        """If only gas raises (electricity-only contract), gas=[] is returned."""
-
-        async def side_effect(req):
-            if req.energy_type == "gas":
-                raise RuntimeError("No gas contract")
-            return fake_electricity
-
-        coordinator._client.get_hourly_energy.side_effect = side_effect
-
-        electricity, gas, _costs = await coordinator._fetch_day(
-            dt_util.now().date() - timedelta(days=1)
-        )
-        assert electricity == fake_electricity
-        assert gas == []
-
-    async def test_both_fail_raises(self, coordinator):
-        """If both energy types fail the exception must bubble up."""
-        coordinator._client.get_hourly_energy.side_effect = RuntimeError("API down")
-
-        with pytest.raises(RuntimeError, match="API down"):
-            await coordinator._fetch_day(dt_util.now().date() - timedelta(days=1))
-
-    async def test_gas_failure_does_not_suppress_electricity_success(
-        self, coordinator, fake_electricity
-    ):
-        """A gas exception must not affect the electricity result."""
-        call_count = [0]
-
-        async def side_effect(req):
-            call_count[0] += 1
-            if req.energy_type == "gas":
-                raise RuntimeError("Gas API error")
-            return fake_electricity
-
-        coordinator._client.get_hourly_energy.side_effect = side_effect
-
-        electricity, gas, _costs = await coordinator._fetch_day(
-            dt_util.now().date() - timedelta(days=1)
-        )
-        assert electricity == fake_electricity
-        assert gas == []
-        assert (
-            call_count[0] == 3
-        )  # all three fetches were attempted (elec + gas + costs)
-
-
-# ── Partial-contract integration tests ────────────────────────────────────────
-
-
-class TestPartialContracts:
-    """
-    End-to-end tests that verify the full pipeline works when one energy
-    type is consistently unavailable (electricity-only or gas-only contract).
+    Each test reimports through the real recorder and reads back what it stored.
     """
 
-    def _electricity_only_side_effect(self, fake_electricity):
-        """Return a side_effect where gas always raises."""
-
-        async def side_effect(req):
-            if req.energy_type == "gas":
-                raise RuntimeError("No gas contract")
-            return fake_electricity
-
-        return side_effect
-
-    def _gas_only_side_effect(self, fake_gas):
-        """Return a side_effect where electricity always raises."""
-
-        async def side_effect(req):
-            if req.energy_type == "electricity":
-                raise RuntimeError("No electricity contract")
-            return fake_gas
-
-        return side_effect
-
-    # ── electricity-only ──────────────────────────────────────────────────────
-
-    async def test_electricity_only_injects_electricity_stats(
-        self, coordinator, fake_electricity
+    async def test_location_without_gas_writes_only_electricity(
+        self, coordinator, hass, freezer
     ):
-        """Electricity-only: STAT_ELECTRICITY_* are injected."""
-        coordinator._client.get_hourly_energy.side_effect = (
-            self._electricity_only_side_effect(fake_electricity)
+        freezer.move_to("2026-01-15T12:00:00Z")  # yesterday is FAKE_DAY
+        coordinator._client.get_hourly_energy.side_effect = lambda req: make_day(
+            req.for_date, gas=None
         )
-        injected_ids = []
 
-        def capture(hass, metadata, stat_data):
-            injected_ids.append(metadata["statistic_id"])
+        await coordinator.async_reimport_statistics(FAKE_DAY)
 
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH, side_effect=capture):
-            await coordinator._async_retry_recent_days(1)
+        for stat_id in _ELECTRICITY_STATS:
+            assert await _stored(hass, stat_id, FAKE_DAY) == hour_starts(FAKE_DAY)
+        for stat_id in _GAS_STATS:
+            assert await _stored(hass, stat_id, FAKE_DAY) == []
+        assert coordinator.data.gas == []
 
-        assert STAT_ELECTRICITY_CONSUMED in injected_ids
-        assert STAT_ELECTRICITY_RETURNED in injected_ids
-        assert STAT_ELECTRICITY_COST in injected_ids
-        assert STAT_ELECTRICITY_RETURNED_COMPENSATION in injected_ids
-
-    async def test_electricity_only_does_not_inject_gas_stats(
-        self, coordinator, fake_electricity
+    async def test_location_without_electricity_writes_only_gas(
+        self, coordinator, hass, freezer
     ):
-        """Electricity-only: STAT_GAS_CONSUMED must NOT be injected."""
-        coordinator._client.get_hourly_energy.side_effect = (
-            self._electricity_only_side_effect(fake_electricity)
+        freezer.move_to("2026-01-15T12:00:00Z")
+        coordinator._client.get_hourly_energy.side_effect = lambda req: make_day(
+            req.for_date, electricity=None
         )
-        injected_ids = []
 
-        def capture(hass, metadata, stat_data):
-            injected_ids.append(metadata["statistic_id"])
+        await coordinator.async_reimport_statistics(FAKE_DAY)
 
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH, side_effect=capture):
-            await coordinator._async_retry_recent_days(1)
+        for stat_id in _GAS_STATS:
+            assert await _stored(hass, stat_id, FAKE_DAY) == hour_starts(FAKE_DAY)
+        for stat_id in _ELECTRICITY_STATS:
+            assert await _stored(hass, stat_id, FAKE_DAY) == []
+        assert coordinator.data.electricity == []
 
-        assert STAT_GAS_CONSUMED not in injected_ids
-        assert STAT_GAS_COST not in injected_ids
-
-    async def test_electricity_only_returns_correct_coordinator_data(
-        self, coordinator, fake_electricity
+    async def test_unpublished_day_writes_nothing_and_later_days_continue(
+        self, coordinator, hass, freezer
     ):
-        """Electricity-only: CoordinatorData has electricity entries and empty gas."""
-        coordinator._client.get_hourly_energy.side_effect = (
-            self._electricity_only_side_effect(fake_electricity)
+        """Rows with only a price are a day Coolblue has not published yet."""
+        freezer.move_to("2026-01-16T12:00:00Z")
+        before, after = FAKE_DAY - timedelta(days=1), FAKE_DAY + timedelta(days=1)
+
+        def rows(req):
+            if req.for_date == FAKE_DAY:
+                return make_day(req.for_date, electricity=None, gas=None)
+            return make_day(req.for_date)
+
+        coordinator._client.get_hourly_energy.side_effect = rows
+
+        await coordinator.async_reimport_statistics(before)
+
+        for stat_id in _ALL_STATS:
+            assert await _stored(hass, stat_id, FAKE_DAY) == []
+        # 24 kWh on the day before, 24 more the day after; nothing in between.
+        assert await _last_sum(hass, STAT_ELECTRICITY_CONSUMED, after) == pytest.approx(
+            48.0
         )
 
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
-            await coordinator._async_retry_recent_days(1)
-
-        assert coordinator._last_data.electricity == fake_electricity
-        assert coordinator._last_data.gas == []
-
-    async def test_electricity_only_day_is_not_skipped_as_empty(
-        self, coordinator, fake_electricity
+    async def test_autumn_fall_back_day_writes_all_25_hours(
+        self, coordinator, hass, freezer
     ):
-        """A day with only electricity data must NOT be skipped ('no data' guard)."""
-        coordinator._client.get_hourly_energy.side_effect = (
-            self._electricity_only_side_effect(fake_electricity)
+        """2026-10-25 repeats 02:00 in Amsterdam; both hours keep their own point."""
+        freezer.move_to("2026-10-26T12:00:00Z")
+        day = date(2026, 10, 25)
+
+        await coordinator.async_reimport_statistics(day)
+
+        starts = await _stored(hass, STAT_ELECTRICITY_CONSUMED, day)
+        assert len(set(starts)) == 25
+        assert starts[2:4] == [  # 02:00 CEST, then 02:00 CET
+            datetime(2026, 10, 25, 0, tzinfo=UTC),
+            datetime(2026, 10, 25, 1, tzinfo=UTC),
+        ]
+        assert await _last_sum(hass, STAT_ELECTRICITY_CONSUMED, day) == pytest.approx(
+            25.0
         )
-        injected_ids = []
-
-        def capture(hass, metadata, stat_data):
-            injected_ids.append(metadata["statistic_id"])
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH, side_effect=capture):
-            await coordinator._async_retry_recent_days(1)
-
-        assert STAT_ELECTRICITY_CONSUMED in injected_ids
-        assert STAT_ELECTRICITY_RETURNED in injected_ids
-
-    # ── gas-only ──────────────────────────────────────────────────────────────
-
-    async def test_gas_only_injects_gas_stats(self, coordinator, fake_gas):
-        """Gas-only: STAT_GAS_CONSUMED is injected."""
-        coordinator._client.get_hourly_energy.side_effect = self._gas_only_side_effect(
-            fake_gas
-        )
-        injected_ids = []
-
-        def capture(hass, metadata, stat_data):
-            injected_ids.append(metadata["statistic_id"])
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH, side_effect=capture):
-            await coordinator._async_retry_recent_days(1)
-
-        assert STAT_GAS_CONSUMED in injected_ids
-        assert STAT_GAS_COST in injected_ids
-
-    async def test_gas_only_does_not_inject_electricity_stats(
-        self, coordinator, fake_gas
-    ):
-        """Gas-only: STAT_ELECTRICITY_* must NOT be injected."""
-        coordinator._client.get_hourly_energy.side_effect = self._gas_only_side_effect(
-            fake_gas
-        )
-        injected_ids = []
-
-        def capture(hass, metadata, stat_data):
-            injected_ids.append(metadata["statistic_id"])
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH, side_effect=capture):
-            await coordinator._async_retry_recent_days(1)
-
-        assert STAT_ELECTRICITY_CONSUMED not in injected_ids
-        assert STAT_ELECTRICITY_RETURNED not in injected_ids
-        assert STAT_ELECTRICITY_COST not in injected_ids
-        assert STAT_ELECTRICITY_RETURNED_COMPENSATION not in injected_ids
-
-    async def test_gas_only_returns_correct_coordinator_data(
-        self, coordinator, fake_gas
-    ):
-        """Gas-only: CoordinatorData has gas entries and empty electricity."""
-        coordinator._client.get_hourly_energy.side_effect = self._gas_only_side_effect(
-            fake_gas
-        )
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
-            await coordinator._async_retry_recent_days(1)
-
-        assert coordinator._last_data.electricity == []
-        assert coordinator._last_data.gas == fake_gas
-
-    async def test_gas_only_day_is_not_skipped_as_empty(self, coordinator, fake_gas):
-        """A day with only gas data must NOT be skipped ('no data' guard)."""
-        coordinator._client.get_hourly_energy.side_effect = self._gas_only_side_effect(
-            fake_gas
-        )
-        injected_ids = []
-
-        def capture(hass, metadata, stat_data):
-            injected_ids.append(metadata["statistic_id"])
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH, side_effect=capture):
-            await coordinator._async_retry_recent_days(1)
-
-        assert STAT_GAS_CONSUMED in injected_ids
-        assert STAT_GAS_COST in injected_ids
-
-    # ── sensor display with partial data ──────────────────────────────────────
-
-    async def test_electricity_only_backfill_works(self, coordinator, fake_electricity):
-        """Backfill for an electricity-only contract must complete without error."""
-        coordinator._client.get_hourly_energy.side_effect = (
-            self._electricity_only_side_effect(fake_electricity)
-        )
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
-            await coordinator._async_backfill(3)
-
-        assert isinstance(coordinator._last_data, CoordinatorData)
-        assert coordinator._last_data.electricity == fake_electricity
-
-    async def test_gas_only_backfill_works(self, coordinator, fake_gas):
-        """Backfill for a gas-only contract must complete without error."""
-        coordinator._client.get_hourly_energy.side_effect = self._gas_only_side_effect(
-            fake_gas
-        )
-
-        with patch(_STATS_PATH, return_value={}), patch(_ADD_PATH):
-            await coordinator._async_backfill(3)
-
-        assert isinstance(coordinator._last_data, CoordinatorData)
-        assert coordinator._last_data.gas == fake_gas

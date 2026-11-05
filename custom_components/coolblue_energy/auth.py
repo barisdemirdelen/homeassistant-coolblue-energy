@@ -85,8 +85,8 @@ class CoolblueAuthError(RuntimeError):
     """Coolblue rejected the account credentials.
 
     Raised where a login is refused, so callers branch on the type instead of
-    reading an error message. A ``RuntimeError`` subclass because that is what
-    ``api_client.API_ERRORS`` already promises callers of the client.
+    reading an error message. A ``RuntimeError`` subclass, matching the
+    ``RuntimeError`` / ``ValueError`` failures the client already raises.
     """
 
 

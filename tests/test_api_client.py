@@ -12,8 +12,7 @@ Focus: make the API client resilient to Coolblue's frequent changes:
 from __future__ import annotations
 
 import json
-from datetime import date
-from typing import Literal
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -23,7 +22,7 @@ from custom_components.coolblue_energy.api_client import ApiClient
 from custom_components.coolblue_energy.auth import CoolblueAuthError
 from custom_components.coolblue_energy.model import GetMeterReadingsRequest
 
-from .conftest import DEBTOR_ID, LOCATION_ID
+from .conftest import DEBTOR_ID, LOCATION_ID, hour_starts
 
 # ── HTTP response doubles ─────────────────────────────────────────────────────
 
@@ -76,43 +75,44 @@ def _client_on(session: MagicMock) -> ApiClient:
     return client
 
 
-# One hour as the portal's /api/insights returns it (trimmed live response).
-_INSIGHTS_BODY = json.dumps(
-    [
-        {
-            "timestamp": "2026-09-24T00:00:00.000Z",
-            "electricity": {
-                "usage": {"peak": 0, "offPeak": 0.47, "single": 0.47, "total": 0.47},
-                "cost": {"amount": 0.15},
+def _insights_body(*rows: dict) -> str:
+    """An /api/insights body holding *rows*; ``overview`` is unused by the client."""
+    return json.dumps({"overview": {}, "insights": list(rows)})
+
+
+# One hour as the portal's /api/insights returns it (trimmed live response, 2026-11).
+_INSIGHTS_BODY = _insights_body(
+    {
+        "timestamp": "2026-09-23T22:00:00Z",
+        "electricity": {
+            "usage": {"peak": 0, "offPeak": 0.47, "single": 0, "total": 0.47},
+            "cost": {
+                "amount": 0.15,
+                "details": [
+                    {
+                        "text": "Variabele leveringskosten dynamisch",
+                        "costType": "DYNAMIC_CONSUMPTION_COST",
+                        "amount": 0.15,
+                    }
+                ],
             },
-            "gas": {"usage": 0, "cost": {"amount": 0}},
-            "dynamicPrice": 0.34,
-            "smartDevices": None,
-        }
-    ]
+        },
+        "gas": {"usage": 0, "cost": {"amount": 0.01, "details": []}},
+        "feedIn": None,
+        "smartDevices": {
+            "cost": 0,
+            "washing": None,
+            "drying": None,
+            "dishwashing": None,
+        },
+        "dynamicPrice": 0.34,
+    }
 )
 
 
-def _mislabelled_day(day: date, rows: int) -> str:
-    """A day of rows as /api/insights (v1) sends them: one per wall-clock hour,
-    in order, but labelled ``max(i - 1, 0)`` (observed live, 2026-09)."""
-    return json.dumps(
-        [
-            {"timestamp": f"{day}T{max(i - 1, 0):02d}:00:00.000Z", "dynamicPrice": i}
-            for i in range(rows)
-        ]
-    )
-
-
-def _insights_request(
-    energy_type: Literal["electricity", "gas", "costs"] = "electricity",
-    for_date: date = date(2026, 9, 24),
-) -> GetMeterReadingsRequest:
+def _insights_request(for_date: date = date(2026, 9, 24)) -> GetMeterReadingsRequest:
     return GetMeterReadingsRequest(
-        customer_id=DEBTOR_ID,
-        connection_uuid=LOCATION_ID,
-        energy_type=energy_type,
-        for_date=for_date,
+        customer_id=DEBTOR_ID, connection_uuid=LOCATION_ID, for_date=for_date
     )
 
 
@@ -124,7 +124,7 @@ class TestHourlyEnergy:
         session = _data_session(_page(_INSIGHTS_BODY))
         client = _client_on(session)
 
-        entries = await client.get_hourly_energy(_insights_request("gas"))
+        entries = await client.get_hourly_energy(_insights_request())
 
         (url,), kwargs = session.get.call_args
         assert url == "https://www.coolblue.nl/api/insights"
@@ -137,55 +137,50 @@ class TestHourlyEnergy:
             "day": "24",
             "locationId": LOCATION_ID,
             "debtorNumber": DEBTOR_ID,
-            "commodity": "gas",
             "hasInsightV2": "false",
         }
-        assert [(e.name, e.dynamic_price) for e in entries] == [("00:00", 0.34)]
+        assert [(e.timestamp, e.dynamic_price) for e in entries] == [
+            (datetime(2026, 9, 23, 22, tzinfo=UTC), 0.34)
+        ]
+        assert entries[0].electricity is not None
         assert entries[0].electricity.usage.total == 0.47
 
-    @pytest.mark.parametrize(
-        "day",
-        [
-            date(2026, 9, 24),
-            # Autumn fall-back: the portal folds the doubled 02:00 into one row.
-            date(2025, 10, 26),
-        ],
-    )
-    async def test_rows_are_labelled_by_position_not_by_the_api_timestamp(
-        self, day: date
-    ):
-        session = _data_session(_page(_mislabelled_day(day, 24)))
+    async def test_autumn_fall_back_day_keeps_both_two_oclock_hours(self):
+        """2026-10-25 has 25 hours in Amsterdam; the portal sends one row each
+        (observed live, 2026-11), and each keeps its own UTC start."""
+        starts = hour_starts(date(2026, 10, 25))
+        body = _insights_body(
+            *(
+                {"timestamp": s.strftime("%Y-%m-%dT%H:%M:%SZ"), "dynamicPrice": 0.3}
+                for s in starts
+            )
+        )
+        session = _data_session(_page(body))
 
         entries = await _client_on(session).get_hourly_energy(
-            _insights_request(for_date=day)
+            _insights_request(for_date=date(2026, 10, 25))
         )
 
-        assert [(e.name, e.dynamic_price) for e in entries] == [
-            (f"{h:02d}:00", h) for h in range(24)
-        ]
+        assert len(entries) == 25
+        assert [e.timestamp for e in entries] == starts
 
-    async def test_spring_forward_day_skips_the_missing_hour(self):
-        """2026-03-29 has 23 rows: 02:00 does not exist in Amsterdam."""
-        day = date(2026, 3, 29)
-        session = _data_session(_page(_mislabelled_day(day, 23)))
-
-        entries = await _client_on(session).get_hourly_energy(
-            _insights_request(for_date=day)
+    async def test_unpublished_hours_parse_as_absent_readings(self):
+        """Before Coolblue publishes a day, rows carry a price but null readings."""
+        body = _insights_body(
+            {
+                "timestamp": "2026-11-04T23:00:00Z",
+                "electricity": None,
+                "gas": None,
+                "feedIn": None,
+                "smartDevices": None,
+                "dynamicPrice": 0.37,
+            }
         )
+        session = _data_session(_page(body))
 
-        assert [e.name for e in entries] == [
-            "00:00", "01:00", "03:00", "04:00", "05:00", "06:00", "07:00", "08:00",
-            "09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00",
-            "17:00", "18:00", "19:00", "20:00", "21:00", "22:00", "23:00",
-        ]  # fmt: skip
+        (entry,) = await _client_on(session).get_hourly_energy(_insights_request())
 
-    async def test_more_rows_than_hours_in_the_day_is_a_value_error(self):
-        """25 rows cannot be placed on a day with 24 wall-clock hours."""
-        day = date(2025, 10, 26)
-        session = _data_session(_page(_mislabelled_day(day, 25)))
-
-        with pytest.raises(ValueError, match="at most 24"):
-            await _client_on(session).get_hourly_energy(_insights_request(for_date=day))
+        assert (entry.electricity, entry.gas, entry.feed_in) == (None, None, None)
 
 
 # ── Retry Logic ───────────────────────────────────────────────────────────────
@@ -200,7 +195,7 @@ class TestRetryOnTransientFailure:
         entries = await _client_on(session).get_hourly_energy(_insights_request())
 
         assert session.get.call_count == 3
-        assert [e.name for e in entries] == ["00:00"]
+        assert [e.dynamic_price for e in entries] == [0.34]
 
     async def test_exhausted_retries_raise_last_error(self):
         session = _data_session(_page(status=502), _page(status=502), _page(status=504))
@@ -226,7 +221,7 @@ class TestRetryOnTransientFailure:
         entries = await _client_on(session).get_hourly_energy(_insights_request())
 
         assert session.get.call_count == 2
-        assert [e.name for e in entries] == ["00:00"]
+        assert [e.dynamic_price for e in entries] == [0.34]
 
     async def test_non_json_response_is_a_value_error_without_retry(self):
         """An HTML page instead of JSON (e.g. a login redirect) fails fast."""

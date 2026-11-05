@@ -38,28 +38,11 @@ from .const import (
 from .ha_external_statistics.external_statistic import ExternalStatistic
 from .model import MeterReadingEntry
 
-# Dutch local timezone — all hour labels from the API are in this zone.
+# Dutch local timezone — Coolblue's calendar days are Amsterdam days.
 _TZ_NL = ZoneInfo("Europe/Amsterdam")
 
 
 # ── Timezone helpers ──────────────────────────────────────────────────────────
-
-
-def _entry_to_utc(name: str, for_date: date) -> datetime:
-    """
-    Convert an Amsterdam-local ``"HH:MM"`` hour label + calendar date to a
-    timezone-aware UTC ``datetime``.
-
-    The *name* field on :class:`~model.MeterReadingEntry` stores the
-    Amsterdam local hour (e.g. ``"14:00"``).  This helper applies the
-    correct CET/CEST offset so the result can be used as the ``start``
-    of a ``StatisticData`` point.
-    """
-    h, m = int(name[:2]), int(name[3:5])
-    local_dt = datetime(
-        for_date.year, for_date.month, for_date.day, h, m, tzinfo=_TZ_NL
-    )
-    return local_dt.astimezone(UTC)
 
 
 def _day_start_utc(day: date) -> datetime:
@@ -67,9 +50,9 @@ def _day_start_utc(day: date) -> datetime:
     return datetime(day.year, day.month, day.day, 0, 0, tzinfo=_TZ_NL).astimezone(UTC)
 
 
-def _ts(entry: MeterReadingEntry, for_date: date) -> datetime:
-    """``period_start_fn`` adapter: convert entry.name + for_date to UTC."""
-    return _entry_to_utc(entry.name, for_date)
+def _ts(entry: MeterReadingEntry, _for_date: date) -> datetime:
+    """``period_start_fn`` adapter: the API already labels rows by UTC hour start."""
+    return entry.timestamp
 
 
 # ── Concrete statistic instances ──────────────────────────────────────────────
@@ -81,7 +64,7 @@ ELECTRICITY_CONSUMED: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
     unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
     unit_class="energy",
     period_start_fn=_ts,
-    value_fn=lambda e: e.electricity.usage.total,
+    value_fn=lambda e: e.electricity.usage.total if e.electricity else 0.0,
 )
 
 ELECTRICITY_RETURNED: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
@@ -91,8 +74,8 @@ ELECTRICITY_RETURNED: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
     unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
     unit_class="energy",
     period_start_fn=_ts,
-    # feed_in.production.total is positive as returned by the API.
-    value_fn=lambda e: e.feed_in.production.total if e.feed_in else 0.0,
+    # feed_in.production.total is negative as returned by the API.
+    value_fn=lambda e: -e.feed_in.production.total if e.feed_in else 0.0,
 )
 
 GAS_CONSUMED: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
@@ -102,7 +85,7 @@ GAS_CONSUMED: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
     unit_of_measurement=UnitOfVolume.CUBIC_METERS,
     unit_class="volume",
     period_start_fn=_ts,
-    value_fn=lambda e: e.gas.usage,
+    value_fn=lambda e: e.gas.usage if e.gas else 0.0,
 )
 
 ELECTRICITY_COST: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
@@ -112,8 +95,7 @@ ELECTRICITY_COST: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
     unit_of_measurement=CURRENCY_EURO,
     unit_class=None,
     period_start_fn=_ts,
-    # Cost comes from the dedicated "costs" API response.
-    value_fn=lambda e: e.electricity.cost.amount,
+    value_fn=lambda e: e.electricity.cost.amount if e.electricity else 0.0,
 )
 
 ELECTRICITY_RETURNED_COMPENSATION: ExternalStatistic[MeterReadingEntry] = (
@@ -136,8 +118,7 @@ GAS_COST: ExternalStatistic[MeterReadingEntry] = ExternalStatistic(
     unit_of_measurement=CURRENCY_EURO,
     unit_class=None,
     period_start_fn=_ts,
-    # Cost comes from costs entries (gas.cost.amount is populated in costs responses).
-    value_fn=lambda e: e.gas.cost.amount,
+    value_fn=lambda e: e.gas.cost.amount if e.gas else 0.0,
 )
 
 ALL_STATISTICS: tuple[ExternalStatistic[MeterReadingEntry], ...] = (

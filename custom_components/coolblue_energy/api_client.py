@@ -22,30 +22,16 @@ import re
 from typing import Self
 
 import aiohttp
-from pydantic import TypeAdapter
 
 from .auth import AuthService
-from .model import GetMeterReadingsRequest, MeterReadingEntry
+from .model import GetMeterReadingsRequest, InsightsResponse, MeterReadingEntry
 
 logger = logging.getLogger(__name__)
-
-_MeterReadingList = TypeAdapter(list[MeterReadingEntry])
 
 # ── Module-level constants ────────────────────────────────────────────────────
 
 ENERGY_URL = "https://www.coolblue.nl/nl/mijn-coolblue-account/energie/energieverbruik"
 INSIGHTS_URL = "https://www.coolblue.nl/api/insights"
-
-#: Closed set of exceptions the public ``ApiClient`` methods raise on failure:
-#: transport errors and timeouts from aiohttp, plus the ``RuntimeError`` /
-#: ``ValueError`` that ``_retry_with_backoff`` re-raises for deterministic
-#: parse/contract failures. Callers catch this instead of a blind ``Exception``.
-API_ERRORS: tuple[type[Exception], ...] = (
-    aiohttp.ClientError,
-    TimeoutError,
-    RuntimeError,
-    ValueError,
-)
 
 
 class ApiClient:
@@ -195,13 +181,10 @@ class ApiClient:
         """
         Fetch hourly energy data for the date specified in *request*.
 
-        Calls ``GET /api/insights`` and returns the JSON response parsed into
-        typed :class:`~model.MeterReadingEntry` objects.
+        Calls ``GET /api/insights`` and returns the ``insights`` rows of the JSON
+        response parsed into typed :class:`~model.MeterReadingEntry` objects,
+        one per UTC hour of the Amsterdam day (23, 24 or 25 of them).
         Retries on transient failures (5xx, timeouts).
-
-        The portal returns one row per wall-clock hour, in order, but labels
-        row *i* as hour ``max(i - 1, 0)``. Row position is therefore the only
-        reliable hour, and each entry's ``timestamp`` is rewritten from it.
         """
 
         async def fetch() -> str:
@@ -215,17 +198,7 @@ class ApiClient:
                 return await r.text()
 
         raw = await self._retry_with_backoff(fn_name="insights", operation=fetch)
-        entries = _MeterReadingList.validate_json(raw)
-        hours = request.hour_timestamps()
-        if len(entries) > len(hours):
-            raise ValueError(
-                f"Expected at most {len(hours)} hourly rows for "
-                f"{request.for_date}, got {len(entries)}"
-            )
-        return [
-            entry.model_copy(update={"timestamp": ts})
-            for entry, ts in zip(entries, hours, strict=False)
-        ]
+        return InsightsResponse.model_validate_json(raw).insights
 
     async def close(self) -> None:
         """Close the underlying HTTP session."""

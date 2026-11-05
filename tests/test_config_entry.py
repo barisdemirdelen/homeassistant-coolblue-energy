@@ -33,9 +33,9 @@ from custom_components.coolblue_energy.const import (
     SERVICE_REIMPORT_STATISTICS,
 )
 
-# One poll of the retry window costs three API calls per day (electricity, gas,
-# costs), so a single scheduled refresh is exactly this many calls.
-_CALLS_PER_POLL = 3 * 3
+# One poll of the retry window costs one API call per day, so a single
+# scheduled refresh is exactly this many calls.
+_CALLS_PER_POLL = 3
 
 
 async def _setup(
@@ -346,5 +346,5 @@ async def test_reimport_runs_against_the_named_entry(
         blocking=True,
     )
 
-    # One day (yesterday through yesterday) × electricity, gas, costs.
-    assert mock_api_client.get_hourly_energy.call_count == before + 3
+    # One day (yesterday through yesterday), one call.
+    assert mock_api_client.get_hourly_energy.call_count == before + 1

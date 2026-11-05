@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
@@ -45,133 +48,81 @@ ENTRY_DATA = {
     CONF_LOCATION_ID: LOCATION_ID,
 }
 
-_FAKE_DATE = "2026-01-01"
+_AMSTERDAM = ZoneInfo("Europe/Amsterdam")
+
+# The day most tests inject; any fixed date works.
+FAKE_DAY = date(2026, 1, 14)
 
 
-def _ts(hour: int) -> str:
-    return f"{_FAKE_DATE}T{hour:02d}:00:00.000Z"
+def hour_starts(day: date) -> list[datetime]:
+    """UTC start of every wall-clock hour of *day* in Amsterdam: 23, 24 or 25."""
+    start = datetime.combine(day, time(), _AMSTERDAM).astimezone(UTC)
+    end = datetime.combine(day + timedelta(days=1), time(), _AMSTERDAM).astimezone(UTC)
+    return [
+        start + timedelta(hours=h) for h in range((end - start) // timedelta(hours=1))
+    ]
 
 
-def make_electricity_entry(
-    hour: int,
-    electricity: float = 1.0,
-    production: float = 0.2,
-    price: float = 0.25,
+def make_entry(
+    start: datetime,
+    *,
+    electricity: float | None = 1.0,
+    feed_in: float = 0.2,
     electricity_cost: float = 0.25,
+    compensation: float = 0.05,
+    gas: float | None = 0.05,
+    gas_cost: float = 0.10,
+    price: float = 0.25,
 ) -> MeterReadingEntry:
-    """Create one hourly electricity-type MeterReadingEntry."""
+    """One hourly ``/api/insights`` row.
+
+    *feed_in* (kWh exported) and *compensation* (EUR earned) are given as the
+    household sees them and stored with the API's sign: both negative.
+    ``electricity=None`` / ``gas=None`` give the ``null`` the API sends for an
+    energy type the location has no meter for, or that is not yet published.
+    """
     return MeterReadingEntry(
-        timestamp=_ts(hour),
-        electricity=ElectricityData(
-            usage=PeakUsage(total=electricity, off_peak=0.6, peak=0.4),
+        timestamp=start,
+        electricity=None
+        if electricity is None
+        else ElectricityData(
+            usage=PeakUsage(total=electricity),
             cost=AmountData(amount=electricity_cost),
         ),
-        gas=GasData(usage=0.0),
-        feed_in=FeedInData(
-            production=PeakUsage(total=production, off_peak=production, peak=0.0),
-            cost=AmountData(amount=-0.05),
+        feed_in=None
+        if electricity is None
+        else FeedInData(
+            production=PeakUsage(total=-feed_in),
+            cost=AmountData(amount=-compensation),
         ),
+        gas=None
+        if gas is None
+        else GasData(usage=gas, cost=AmountData(amount=gas_cost)),
         dynamic_price=price,
     )
 
 
-def make_gas_entry(hour: int, gas: float = 0.05) -> MeterReadingEntry:
-    """Create one hourly gas-type MeterReadingEntry."""
-    return MeterReadingEntry(
-        timestamp=_ts(hour),
-        gas=GasData(usage=gas),
-    )
-
-
-def make_cost_entry(
-    hour: int,
-    electricity_cost: float = 0.25,
-    gas_cost: float = 0.10,
-    production_cost: float = 0.0,
-) -> MeterReadingEntry:
-    """Create one hourly costs-type MeterReadingEntry (from the 'costs' API request).
-
-    The electricity and gas consumption fields are 0 — only the cost breakdown
-    fields carry meaningful data in this response type.
-    """
-    return MeterReadingEntry(
-        timestamp=_ts(hour),
-        electricity=ElectricityData(cost=AmountData(amount=electricity_cost)),
-        gas=GasData(cost=AmountData(amount=gas_cost)),
-        feed_in=FeedInData(cost=AmountData(amount=production_cost))
-        if production_cost
-        else None,
-    )
-
-
-def make_day_electricity(
-    n_hours: int = 24, electricity: float = 1.0, production: float = 0.2
-) -> list[MeterReadingEntry]:
-    """Return *n_hours* uniform electricity entries."""
-    return [
-        make_electricity_entry(h, electricity=electricity, production=production)
-        for h in range(n_hours)
-    ]
-
-
-def make_day_gas(n_hours: int = 24, gas: float = 0.05) -> list[MeterReadingEntry]:
-    """Return *n_hours* uniform gas entries."""
-    return [make_gas_entry(h, gas=gas) for h in range(n_hours)]
-
-
-def make_day_costs(
-    n_hours: int = 24,
-    electricity_cost: float = 0.25,
-    gas_cost: float = 0.10,
-    production_cost: float = 0.0,
-) -> list[MeterReadingEntry]:
-    """Return *n_hours* uniform cost entries (from the 'costs' API request)."""
-    return [
-        make_cost_entry(
-            h,
-            electricity_cost=electricity_cost,
-            gas_cost=gas_cost,
-            production_cost=production_cost,
-        )
-        for h in range(n_hours)
-    ]
+def make_day(day: date = FAKE_DAY, **kwargs: Any) -> list[MeterReadingEntry]:
+    """Every hourly row of *day*, each built by :func:`make_entry` from *kwargs*."""
+    return [make_entry(start, **kwargs) for start in hour_starts(day)]
 
 
 # ── Pytest fixtures ───────────────────────────────────────────────────────────
 
 
 @pytest.fixture
-def fake_electricity() -> list[MeterReadingEntry]:
-    """24 electricity entries: 1.0 kWh/h consumed, 0.2 kWh/h produced."""
-    return make_day_electricity()
+def fake_day() -> list[MeterReadingEntry]:
+    """FAKE_DAY's 24 rows: per hour 1.0 kWh used, 0.2 kWh fed in, 0.05 m³ gas,
+    €0.25 electricity cost, €0.05 compensation, €0.10 gas cost."""
+    return make_day()
 
 
 @pytest.fixture
-def fake_gas() -> list[MeterReadingEntry]:
-    """24 gas entries: 0.05 m³/h consumed."""
-    return make_day_gas()
-
-
-@pytest.fixture
-def fake_costs() -> list[MeterReadingEntry]:
-    """24 cost entries: €0.25/h electricity cost, €0.10/h gas cost."""
-    return make_day_costs()
-
-
-@pytest.fixture
-def mock_api_client(fake_electricity, fake_gas, fake_costs) -> AsyncMock:
-    """AsyncMock ApiClient that returns fake entries based on energy_type."""
+def mock_api_client() -> AsyncMock:
+    """AsyncMock ApiClient whose every requested day has default readings."""
     client = AsyncMock()
     client.get_energy_ids.return_value = (DEBTOR_ID, LOCATION_ID)
-
-    def _side_effect(req):
-        if req.energy_type == "electricity":
-            return fake_electricity
-        if req.energy_type == "gas":
-            return fake_gas
-        return fake_costs  # "costs"
-
-    client.get_hourly_energy.side_effect = _side_effect
+    client.get_hourly_energy.side_effect = lambda req: make_day(req.for_date)
     return client
 
 
