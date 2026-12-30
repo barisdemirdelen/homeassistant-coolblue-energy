@@ -125,9 +125,9 @@ The plugin pins an exact Home Assistant version, so `homeassistant` and
 
 ## CI
 
-GitHub Actions only runs hassfest validation, HACS validation, and the release packaging
-workflow. **No workflow runs ruff, ty, or pytest** — local checks are the only gate, so run
-them.
+`.github/workflows/checks.yaml` runs ruff, `ruff format --check`, ty and pytest on every push
+and pull request, from a locked `uv sync`. The other workflows are hassfest validation, HACS
+validation and release packaging. Run the checks locally before you push.
 
 ## Versioning
 
