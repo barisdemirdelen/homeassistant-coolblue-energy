@@ -118,40 +118,49 @@ class TestAsyncGetLastSum:
 
         assert result == pytest.approx(0.0)
 
-    async def test_query_window_uses_lookback_hours(
-        self, recorder_mock: None, hass: HomeAssistant
+    @pytest.mark.parametrize(
+        ("rows", "expected"),
+        [
+            ([(-720, 100.0), (-168, 120.0)], 120.0),
+            ([(-720, 100.0), (-168, 0.0)], 0.0),
+            ([(-168, -20.0)], -20.0),
+            ([(-1, 40.0), (0, 900.0), (1, 1000.0)], 40.0),
+            ([(0, 900.0), (1, 1000.0)], 0.0),
+        ],
+        ids=["long-gap", "zero", "negative", "exclusive-bound", "future-only"],
+    )
+    async def test_latest_sum_before_the_bound_survives_any_gap(
+        self,
+        recorder_mock: None,
+        hass: HomeAssistant,
+        rows: list[tuple[int, float]],
+        expected: float,
     ) -> None:
-        """lookback_hours sets the lower bound; before_dt is an exclusive upper one."""
+        """*rows* are ``(hours from the bound, stored sum)``."""
         stat = _make_stat()
-        # 14:00 the day before is exactly 10 h before the 00:00 bound, 13:00 is 11 h
-        # before it, and the 00:00 row sits on the bound itself.
-        await _store(hass, stat, [Entry(13, 1.0), Entry(14, 2.0)])
-        await _store(hass, stat, [Entry(0, 99.0)], _DATE, seed_sum=3.0)
+        for hours, stored_sum in rows:
+            start = _DAY_START + timedelta(hours=hours)
+            await _store(hass, stat, [Entry(start.hour, stored_sum)], start.date())
 
-        within = await async_get_last_sum(
-            hass, "dom:stat", _DAY_START, lookback_hours=10
-        )
-        outside = await async_get_last_sum(
-            hass, "dom:stat", _DAY_START, lookback_hours=9
-        )
+        result = await async_get_last_sum(hass, "dom:stat", _DAY_START)
 
-        assert within == pytest.approx(3.0)  # the 14:00 row, not the 00:00 one
-        assert outside == pytest.approx(0.0)
+        assert result == pytest.approx(expected)
 
-    async def test_default_lookback_is_25_hours(
-        self, recorder_mock: None, hass: HomeAssistant
+    @pytest.mark.parametrize(
+        "offset",
+        [timedelta(minutes=30), timedelta(seconds=1), timedelta(microseconds=1)],
+    )
+    async def test_hour_in_progress_at_the_bound_is_included(
+        self, recorder_mock: None, hass: HomeAssistant, offset: timedelta
     ) -> None:
+        """A row that starts before a mid-hour bound counts; the next hour does not."""
         stat = _make_stat()
-        # 23:00 two days earlier is exactly 25 h before the bound.
-        await _store(hass, stat, [Entry(23, 4.0)], _DATE - timedelta(days=2))
+        await _store(hass, stat, [Entry(23, 30.0)])
+        await _store(hass, stat, [Entry(0, 10.0), Entry(1, 10.0)], _DATE, seed_sum=30.0)
 
-        default = await async_get_last_sum(hass, "dom:stat", _DAY_START)
-        narrower = await async_get_last_sum(
-            hass, "dom:stat", _DAY_START, lookback_hours=24
-        )
+        result = await async_get_last_sum(hass, "dom:stat", _DAY_START + offset)
 
-        assert default == pytest.approx(4.0)
-        assert narrower == pytest.approx(0.0)
+        assert result == pytest.approx(40.0)
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +194,25 @@ class TestAsyncInjectDay:
         )
 
         assert result["dom:a"] == pytest.approx(53.0)
+
+    async def test_repeated_import_after_a_gap_does_not_double_count(
+        self, recorder_mock: None, hass: HomeAssistant
+    ) -> None:
+        """Reimported hours build on their predecessor, not on themselves or later rows."""
+        stat = _make_stat("dom:a")
+        await _store(hass, stat, [Entry(0, 100.0)], _DATE - timedelta(days=30))
+        await _store(hass, stat, [Entry(0, 900.0)], _DATE + timedelta(days=2))
+
+        for _ in range(2):
+            await async_inject_day(
+                hass, [(stat, [Entry(0, 2.0), Entry(1, 3.0)])], _DATE, _DAY_START
+            )
+            await async_wait_recording_done(hass)
+
+        rows = await async_stat_rows(
+            hass, "dom:a", _DAY_START, _DAY_START + timedelta(days=3)
+        )
+        assert [row["sum"] for row in rows] == [102.0, 105.0, 900.0]
 
     async def test_multiple_stats_chained(
         self, recorder_mock: None, hass: HomeAssistant

@@ -110,7 +110,12 @@ Two rules when writing against it:
 Statistics tests go *through* the recorder, not around it: write with
 `ExternalStatistic.inject`, then read back with `async_stat_rows`
 (`tests/ha_external_statistics/conftest.py`) or with the helper under test. Patching
-`statistics_during_period` only proves the code called it.
+`statistic_during_period` only proves the code called it.
+
+`async_add_external_statistics` only queues a write, and the recorder holds that queue until
+Home Assistant has started — while the first backfill runs during setup. A seed read sees
+committed rows only, so within a run seeds chain in memory. The test `hass` is already started;
+reproduce startup with `recorder_queue_held` (same `conftest.py`).
 
 `StatisticsLoopMixin` is the exception that needs no harness: it never touches `hass`, so
 `tests/ha_external_statistics/test_statistics_mixin.py` drives it through a plain subclass.
