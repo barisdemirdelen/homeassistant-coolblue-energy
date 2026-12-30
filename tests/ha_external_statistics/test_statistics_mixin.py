@@ -81,10 +81,9 @@ class TestProcessDayRange:
     async def test_seed_preserved_after_failure(self):
         """Seed sums must be preserved after a failure (failed day = zero consumption).
 
-        Resetting the seed to None causes the next day to re-query the DB with a
-        stale baseline, which produces a large negative spike in the statistics graph.
-        Instead the last-successful seed should be forwarded unchanged so the
-        cumulative sum continues from the correct value.
+        Resetting the seed to None would make the next day read the recorder,
+        which misses this run's still-queued writes and restarts the cumulative
+        sum from an older value.
         """
         mixin = _FakeMixin()
         seeds_received: dict[date, object] = {}
@@ -105,6 +104,20 @@ class TestProcessDayRange:
         # Seed must be preserved (not reset) so the next day's cumulative sum
         # continues from the same baseline instead of producing a negative spike.
         assert seeds_received[date(2026, 3, 27)] == {"stat": 1.0}
+
+    @pytest.mark.asyncio
+    async def test_statistic_missing_from_a_day_keeps_its_seed(self):
+        """A day that reports only some statistics must not drop the others' seeds."""
+        mixin = _FakeMixin()
+        mixin.process_day = AsyncMock(
+            side_effect=[{"power": 1.0, "gas": 5.0}, {"power": 2.0}, None]
+        )
+
+        await mixin._async_process_day_range(
+            [date(2026, 3, 25), date(2026, 3, 26), date(2026, 3, 27)]
+        )
+
+        assert mixin.process_day.call_args.args[1] == {"power": 2.0, "gas": 5.0}
 
     @pytest.mark.asyncio
     async def test_seeds_chained_across_consecutive_successes(self):

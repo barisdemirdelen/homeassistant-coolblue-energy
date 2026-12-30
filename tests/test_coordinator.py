@@ -35,15 +35,12 @@ from custom_components.coolblue_energy.const import (
 from custom_components.coolblue_energy.coordinator import (
     CoordinatorData,
 )
-from custom_components.coolblue_energy.ha_external_statistics.recorder import (
-    async_get_last_sum,
-)
 from custom_components.coolblue_energy.statistics import _day_start_utc
 
 from .conftest import FAKE_DAY, hour_starts, make_day
-from .ha_external_statistics.conftest import async_stat_rows
+from .ha_external_statistics.conftest import async_stat_rows, recorder_queue_held
 
-_STATS_PATH = "custom_components.coolblue_energy.ha_external_statistics.recorder.statistics_during_period"
+_STATS_PATH = "custom_components.coolblue_energy.ha_external_statistics.recorder.statistic_during_period"
 _GET_SUM_PATH = "custom_components.coolblue_energy.ha_external_statistics.recorder.async_get_last_sum"
 _ADD_PATH = "custom_components.coolblue_energy.ha_external_statistics.external_statistic.async_add_external_statistics"
 
@@ -96,61 +93,6 @@ class TestDayStartUtc:
         assert _day_start_utc(date(2026, 3, 29)) == datetime(
             2026, 3, 28, 23, 0, tzinfo=UTC
         )
-
-
-# ── async_get_last_sum ────────────────────────────────────────────────────────
-
-
-class TestAsyncGetLastSum:
-    async def test_returns_zero_when_no_data(self, coordinator):
-        before_dt = datetime(2026, 1, 14, 23, 0, tzinfo=UTC)
-        with patch(_STATS_PATH, return_value={}):
-            result = await async_get_last_sum(
-                coordinator.hass, STAT_ELECTRICITY_CONSUMED, before_dt
-            )
-        assert result == 0.0
-
-    async def test_returns_last_entry_sum(self, coordinator):
-        before_dt = datetime(2026, 1, 14, 23, 0, tzinfo=UTC)
-        fake = {
-            STAT_ELECTRICITY_CONSUMED: [
-                {"sum": 100.0},
-                {"sum": 101.5},  # ← last entry wins
-            ]
-        }
-        with patch(_STATS_PATH, return_value=fake):
-            result = await async_get_last_sum(
-                coordinator.hass, STAT_ELECTRICITY_CONSUMED, before_dt
-            )
-        assert result == pytest.approx(101.5)
-
-    async def test_returns_zero_for_none_sum(self, coordinator):
-        """A None sum (data gap) must fall back to 0.0."""
-        before_dt = datetime(2026, 1, 14, 23, 0, tzinfo=UTC)
-        with patch(
-            _STATS_PATH, return_value={STAT_ELECTRICITY_CONSUMED: [{"sum": None}]}
-        ):
-            result = await async_get_last_sum(
-                coordinator.hass, STAT_ELECTRICITY_CONSUMED, before_dt
-            )
-        assert result == 0.0
-
-    async def test_queries_25h_window_before_dt(self, coordinator):
-        """The query window must start 25 h before before_dt to cover DST days."""
-        before_dt = datetime(2026, 1, 14, 23, 0, tzinfo=UTC)
-        expected_start = before_dt - timedelta(hours=25)
-        captured = {}
-
-        def capture(hass, start, end, stat_ids, period, units, types):
-            captured["start"] = start
-            return {}
-
-        with patch(_STATS_PATH, side_effect=capture):
-            await async_get_last_sum(
-                coordinator.hass, STAT_ELECTRICITY_CONSUMED, before_dt
-            )
-
-        assert captured["start"] == expected_start
 
 
 # ── _inject_statistics ────────────────────────────────────────────────────────
@@ -542,34 +484,6 @@ class TestAsyncRetryRecentDays:
             await coordinator._async_retry_recent_days(3)
 
         assert fetch_count[0] == 3
-
-    async def test_empty_day_resets_seed_for_next_day(self, coordinator):
-        """
-        After an empty day, seed_sums must be reset to None so the following
-        day re-queries the DB for its seed sum rather than using a stale value.
-        """
-        get_sum_calls = []
-
-        async def spy_get_sum(hass, stat_id, dt, **kwargs):
-            get_sum_calls.append(stat_id)
-            return 0.0
-
-        original_fetch = coordinator._fetch_day
-
-        async def patched_fetch(day):
-            if (dt_util.now().date() - day).days == 2:
-                return []
-            return await original_fetch(day)
-
-        coordinator._fetch_day = patched_fetch
-
-        with patch(_GET_SUM_PATH, side_effect=spy_get_sum), patch(_ADD_PATH):
-            await coordinator._async_retry_recent_days(3)
-
-        # day-3 has no prior seed → 6 DB queries
-        # day-2 is empty → seed reset
-        # day-1 has no seed (reset) → 6 more DB queries
-        assert len(get_sum_calls) == 12
 
     async def test_returns_most_recent_day_with_data_when_yesterday_empty(
         self, coordinator
@@ -973,6 +887,30 @@ class TestReadingsPerEnergyType:
         for stat_id in _ALL_STATS:
             assert await _stored(hass, stat_id, FAKE_DAY) == []
         # 24 kWh on the day before, 24 more the day after; nothing in between.
+        assert await _last_sum(hass, STAT_ELECTRICITY_CONSUMED, after) == pytest.approx(
+            48.0
+        )
+
+    @pytest.mark.parametrize("failure", [None, "HTTP 500"], ids=["empty", "failed"])
+    async def test_skipped_day_continues_the_sum_while_writes_are_queued(
+        self, coordinator, hass, freezer, failure
+    ):
+        """The first backfill runs before the recorder starts working off its queue."""
+        freezer.move_to("2026-01-16T12:00:00Z")
+        before, after = FAKE_DAY - timedelta(days=1), FAKE_DAY + timedelta(days=1)
+
+        def rows(req):
+            if req.for_date != FAKE_DAY:
+                return make_day(req.for_date)
+            if failure:
+                raise RuntimeError(failure)
+            return []
+
+        coordinator._client.get_hourly_energy.side_effect = rows
+
+        async with recorder_queue_held(hass):
+            await coordinator.async_reimport_statistics(before)
+
         assert await _last_sum(hass, STAT_ELECTRICITY_CONSUMED, after) == pytest.approx(
             48.0
         )
